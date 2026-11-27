@@ -1,10 +1,10 @@
-"""ContentCraft - AI content generation and text summarization system.
+"""ContentCraft - local AI content generation and text summarization system.
 
 Run with:
-    streamlit run app.py
+    streamlit run app.py --server.address 0.0.0.0 --server.port 8501
 
-The app supports a hosted OpenAI-compatible API for public deployment and an
-optional local Ollama provider for development.
+Every AI request goes to Ollama on this laptop (default model qwen2.5:3b).
+No API key and no external AI service is used.
 """
 
 from __future__ import annotations
@@ -12,7 +12,8 @@ from __future__ import annotations
 import hashlib
 import html
 import json
-import re
+import socket
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -21,9 +22,15 @@ import streamlit as st
 import streamlit.components.v1 as components
 
 from ai_engine.errors import ModelError
-from ai_engine.local_model import ModelStatus
+from ai_engine.local_model import (
+    DEFAULT_MODEL,
+    ModelStatus,
+    get_default_host,
+    get_default_model,
+    setup_steps,
+)
 from ai_engine.model_client import TextModel
-from ai_engine.provider import create_model, get_provider_config
+from ollama_service import OllamaService
 from modules.content_generator import (
     CONTENT_TYPES,
     MAX_WORDS,
@@ -49,6 +56,7 @@ PAGES = (
     "Document Summarizer",
     "Text Rewriter",
     "Keyword Extractor",
+    "Settings",
 )
 
 CSS_PATH = Path(__file__).parent / "assets" / "styles.css"
@@ -62,18 +70,85 @@ st.set_page_config(
 
 
 # ----------------------------------------------------------------------
-# Cached resources and status helpers
+# Session state and Ollama status helpers
 # ----------------------------------------------------------------------
-@st.cache_resource(show_spinner=False)
+STATUS_TTL_SECONDS = 15
+
+
+def init_session_state() -> None:
+    """Create per-session Ollama settings with environment defaults."""
+    defaults = {
+        "ollama_host": get_default_host(),
+        "ollama_model": get_default_model(),
+    }
+    for key, value in defaults.items():
+        if key not in st.session_state:
+            st.session_state[key] = value
+
+
+def current_ollama_settings() -> tuple[str, str]:
+    """Return the Ollama URL and model configured for this session."""
+    host = str(st.session_state.get("ollama_host", "")).strip() or get_default_host()
+    model = str(st.session_state.get("ollama_model", "")).strip() or get_default_model()
+    return host, model
+
+
 def get_model() -> TextModel:
-    """One shared model client for the whole session."""
-    return create_model()
+    """Return an Ollama client for the current Ollama URL and model."""
+    host, model = current_ollama_settings()
+    signature = (host, model)
+    cached = st.session_state.get("_model_cache")
+    if cached and cached.get("signature") == signature:
+        return cached["model"]
+
+    client = OllamaService(model=model, host=host)
+    st.session_state["_model_cache"] = {"signature": signature, "model": client}
+    return client
 
 
-@st.cache_data(ttl=10, show_spinner=False)
-def load_status() -> ModelStatus:
-    """Check the configured provider at most every 10 seconds."""
-    return create_model().check()
+def get_status(force: bool = False) -> ModelStatus:
+    """Check Ollama and the selected model, refreshing every few seconds."""
+    host, model = current_ollama_settings()
+    signature = (host, model)
+    cached = st.session_state.get("_status_cache")
+
+    if not force and cached and cached.get("signature") == signature:
+        age = time.monotonic() - cached.get("at", 0.0)
+        if age < STATUS_TTL_SECONDS:
+            return cached["status"]
+
+    status = get_model().check()
+    st.session_state["_status_cache"] = {
+        "signature": signature,
+        "at": time.monotonic(),
+        "status": status,
+    }
+    return status
+
+
+def run_connection_test() -> ModelStatus:
+    """Actively test Ollama and the model, then remember the result."""
+    host, model = current_ollama_settings()
+    status = get_model().test_connection()
+    st.session_state["_status_cache"] = {
+        "signature": (host, model),
+        "at": time.monotonic(),
+        "status": status,
+    }
+    return status
+
+
+def local_network_url() -> str | None:
+    """Return the LAN URL for this machine, if one can be detected."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect(("8.8.8.8", 80))
+            address = sock.getsockname()[0]
+    except OSError:
+        return None
+    if not address or address.startswith("127."):
+        return None
+    return f"http://{address}:8501"
 
 
 @st.cache_data(show_spinner=False, max_entries=20)
@@ -87,27 +162,25 @@ def load_css() -> None:
         st.markdown(f"<style>{CSS_PATH.read_text(encoding='utf-8')}</style>", unsafe_allow_html=True)
 
 
-def require_model(status: ModelStatus) -> bool:
-    """Show a clear error and return False when AI generation is unavailable."""
+def require_model(_status: ModelStatus) -> bool:
+    """Show a clear error and return False when local AI is unavailable."""
+    status = get_status()
     if status.connected and status.model_available:
         return True
 
-    config = get_provider_config()
     st.error(status.message)
-    if config.hosted:
-        st.markdown(
-            '<div class="cc-note">ContentCraft will not show fake AI results. Add '
-            "AI_API_KEY to Streamlit secrets, then refresh the model status.</div>",
-            unsafe_allow_html=True,
-        )
+    st.markdown(
+        '<div class="cc-note">ContentCraft will not show fake AI results. '
+        "Start Ollama or check the Ollama URL on the Settings page, then test the "
+        "connection again.</div>",
+        unsafe_allow_html=True,
+    )
+    if status.connected and not status.model_available:
+        st.code(f"ollama pull {status.model}", language="bash")
     else:
-        st.markdown(
-            '<div class="cc-note">ContentCraft will not show fake AI results. '
-            "Start Ollama locally, then refresh the model status.</div>",
-            unsafe_allow_html=True,
-        )
-        if status.connected and not status.model_available:
-            st.code(f"ollama pull {status.model}", language="bash")
+        with st.expander("Ollama setup help"):
+            for index, step in enumerate(setup_steps(status.model or DEFAULT_MODEL), start=1):
+                st.markdown(f"{index}. {step}")
     return False
 
 
@@ -271,8 +344,63 @@ def now_label() -> str:
 # ----------------------------------------------------------------------
 # Sidebar and dashboard
 # ----------------------------------------------------------------------
-def render_sidebar(status: ModelStatus) -> str:
-    config = get_provider_config()
+def provider_status_label(status: ModelStatus) -> tuple[str, str]:
+    """Return a colour dot and short label for the sidebar status card."""
+    if status.connected and status.model_available:
+        return "ok", "Local model ready"
+    if status.connected:
+        return "warn", "Model not installed"
+    return "off", "Ollama offline"
+
+
+def render_ollama_controls() -> None:
+    """Render the local Ollama settings and connection test."""
+    st.text_input(
+        "Ollama URL",
+        key="ollama_host",
+        placeholder="http://localhost:11434",
+        help="Ollama runs on this laptop. Keep the port on the local network.",
+    )
+    st.text_input(
+        "Ollama model",
+        key="ollama_model",
+        placeholder="qwen2.5:3b",
+        help="Run: ollama pull qwen2.5:3b",
+    )
+
+    test_clicked = st.button(
+        "Test connection",
+        width="stretch",
+        key="sidebar_test_connection",
+    )
+    if test_clicked:
+        with st.spinner("Testing Ollama..."):
+            status = run_connection_test()
+    else:
+        status = get_status()
+
+    dot, label = provider_status_label(status)
+    host, model = current_ollama_settings()
+    st.markdown(
+        f"""
+        <div class="cc-side-status">
+            <div class="cc-side-status-head"><span class="cc-dot {dot}"></span>{html.escape(label)}</div>
+            <div class="cc-side-status-body">{html.escape(model)}<br>{html.escape(host)}</div>
+            <div class="cc-side-status-note">{html.escape(status.message)}</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    if status.connected and not status.model_available:
+        st.code(f"ollama pull {status.model}", language="bash")
+    elif not status.connected:
+        with st.expander("Ollama setup help"):
+            for index, step in enumerate(setup_steps(model), start=1):
+                st.markdown(f"{index}. {step}")
+
+
+def render_sidebar(_status: ModelStatus) -> str:
     with st.sidebar:
         st.markdown(
             """
@@ -280,7 +408,7 @@ def render_sidebar(status: ModelStatus) -> str:
                 <div class="cc-brand-mark">CC</div>
                 <div>
                     <div class="cc-brand-name">ContentCraft</div>
-                    <div class="cc-brand-sub">AI writing studio</div>
+                    <div class="cc-brand-sub">Local AI writing studio</div>
                 </div>
             </div>
             """,
@@ -289,47 +417,16 @@ def render_sidebar(status: ModelStatus) -> str:
 
         page = st.radio("Navigation", PAGES, label_visibility="collapsed", key="navigation")
 
-        if status.model_available:
-            dot, label = "ok", "AI model ready" if config.hosted else "Local model ready"
-        elif status.connected:
-            dot, label = "warn", "AI model unavailable" if config.hosted else "Model unavailable"
-        else:
-            dot, label = "off", "AI not configured" if config.hosted else "Ollama offline"
-
-        body = (
-            "AI-powered writing"
-            if config.hosted
-            else f"{html.escape(status.model)}<br>{html.escape(status.host)}"
-        )
-        st.markdown(
-            f"""
-            <div class="cc-side-status">
-                <div class="cc-side-status-head"><span class="cc-dot {dot}"></span>{html.escape(label)}</div>
-                <div class="cc-side-status-body">{body}</div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-
-        if st.button("Refresh AI status", width="stretch", key="sidebar_refresh"):
-            load_status.clear()
-            st.rerun()
-
         st.markdown("---")
         st.caption("ContentCraft v1.0")
-        st.caption("Public deployment ready" if config.hosted else "Local development mode")
+        st.caption("Runs fully on this laptop - no API keys")
     return page
 
 
 def page_dashboard(status: ModelStatus) -> None:
-    config = get_provider_config()
-    kicker = "AI writing - Public demo" if config.hosted else "Local AI - Privacy-first"
+    kicker = "Local AI - Privacy-first"
     description = (
-        "ContentCraft is a writing assistant for blogs, essays, reports, emails and study "
-        "notes. Summarize long documents, rewrite text in a new style and pull out key terms "
-        "with a secure AI model."
-        if config.hosted
-        else "ContentCraft is a self-contained writing assistant for blogs, essays, reports, "
+        "ContentCraft is a self-contained writing assistant for blogs, essays, reports, "
         "emails and study notes. Summarize long documents, rewrite text in a new style and "
         "pull out key terms with a model running on your own computer."
     )
@@ -366,9 +463,7 @@ def page_dashboard(status: ModelStatus) -> None:
 
     section_title("How the application works", "Four simple steps from an idea or document to a finished result.")
     run_text = (
-        "The AI service generates text when you run an AI tool. Extractive tools run without the AI model."
-        if config.hosted
-        else "Ollama serves the local model on this machine. Extractive tools run without the AI model."
+        "Ollama serves the local model on this laptop. Extractive tools run without the AI model."
     )
     steps = [
         ("Step 01", "Provide input", "Type a topic or paste text, or upload a PDF, DOCX or TXT file."),
@@ -382,26 +477,19 @@ def page_dashboard(status: ModelStatus) -> None:
     )
     st.markdown(f'<div class="cc-steps">{step_html}</div>', unsafe_allow_html=True)
 
-    section_title("AI model status", "AI text is generated only when the configured model is available.")
-    if status.model_available:
-        dot, title = "ok", "AI model ready" if config.hosted else "Local model ready"
-    elif status.connected:
-        dot, title = "warn", "AI model unavailable" if config.hosted else "Model missing"
-    else:
-        dot, title = "off", "AI not configured" if config.hosted else "Ollama is offline"
+    section_title("AI model status", "AI text is generated only when Ollama is available.")
+    dot, title = provider_status_label(status)
 
-    status_meta = ""
-    if not config.hosted:
-        installed = (
-            ", ".join(status.available_models[:6]) if status.available_models else "None detected"
-        )
-        status_meta = (
-            '<div class="cc-status-meta">'
-            f"<span><strong>Model</strong> {html.escape(status.model)}</span>"
-            f"<span><strong>Installed</strong> {html.escape(installed)}</span>"
-            f"<span><strong>Endpoint</strong> {html.escape(status.host)}</span>"
-            "</div>"
-        )
+    installed = (
+        ", ".join(status.available_models[:6]) if status.available_models else "None detected"
+    )
+    status_meta = (
+        '<div class="cc-status-meta">'
+        f"<span><strong>Model</strong> {html.escape(status.model)}</span>"
+        f"<span><strong>Installed</strong> {html.escape(installed)}</span>"
+        f"<span><strong>Endpoint</strong> {html.escape(status.host)}</span>"
+        "</div>"
+    )
 
     st.markdown(
         f"""
@@ -417,15 +505,12 @@ def page_dashboard(status: ModelStatus) -> None:
     action_column, note_column = st.columns([1, 3], vertical_alignment="center")
     with action_column:
         if st.button("Refresh status", width="stretch", key="dashboard_refresh"):
-            load_status.clear()
+            st.session_state.pop("_status_cache", None)
             st.rerun()
     with note_column:
         note = (
-            "The AI service is contacted only when you run an AI action. "
-            "Generated text should always be reviewed before use."
-            if config.hosted
-            else "The first request after starting Ollama can take longer while the model loads. "
-            "Generated text should always be reviewed before use."
+            "The first request after starting Ollama can take longer while the model loads. "
+            "Your text never leaves this laptop. Always review generated text before use."
         )
         st.caption(note)
 
@@ -998,12 +1083,47 @@ def page_keyword_extractor(status: ModelStatus) -> None:
 
 
 # ----------------------------------------------------------------------
+# Settings page
+# ----------------------------------------------------------------------
+def page_settings(status: ModelStatus) -> None:
+    page_head(
+        "Settings",
+        "Settings",
+        "Configure the local AI connection and how ContentCraft is accessed from other devices.",
+    )
+
+    section_title(
+        "Local AI (Ollama)",
+        "Every AI request goes to Ollama running on this laptop. No API key is needed.",
+    )
+    render_ollama_controls()
+
+    section_title(
+        "Presentation access",
+        "Open this address from another device connected to the same Wi-Fi.",
+    )
+    lan_url = local_network_url()
+    if lan_url:
+        st.markdown(
+            f'<div class="cc-note">On the same Wi-Fi, open <strong>{html.escape(lan_url)}</strong>. '
+            "Keep port 11434 (Ollama) private to this laptop.</div>",
+            unsafe_allow_html=True,
+        )
+        render_copy_button(lan_url, "lan-url")
+    else:
+        st.caption(
+            "Could not detect a local network address. Connect this laptop to Wi-Fi and reload the page."
+        )
+
+
+# ----------------------------------------------------------------------
 # Application entry point
 # ----------------------------------------------------------------------
 def main() -> None:
     load_css()
-    status = load_status()
-    page = render_sidebar(status)
+    init_session_state()
+    page = render_sidebar(None)
+    status = get_status()
 
     if page == "Dashboard":
         page_dashboard(status)
@@ -1017,6 +1137,8 @@ def main() -> None:
         page_text_rewriter(status)
     elif page == "Keyword Extractor":
         page_keyword_extractor(status)
+    elif page == "Settings":
+        page_settings(status)
 
 if __name__ == "__main__":
     main()

@@ -1,7 +1,7 @@
-"""Reusable client for an Ollama server used in local development.
+"""Reusable client for the local Ollama server.
 
-Production deployments use the hosted provider in ``hosted_model.py``. This
-client remains available when ``AI_MODE=local`` is selected.
+All ContentCraft AI features use this client. There is no cloud provider and no
+API key path.
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ LocalModelError = ModelError
 
 @dataclass
 class ModelStatus:
-    """Result of checking the local Ollama installation."""
+    """Result of checking an AI provider connection."""
 
     connected: bool
     model_available: bool
@@ -31,6 +31,7 @@ class ModelStatus:
     model: str
     available_models: list[str] = field(default_factory=list)
     message: str = ""
+    verified: bool = False
 
 
 def normalize_host(host: str) -> str:
@@ -130,12 +131,17 @@ class LocalModel:
             model=self.model,
             available_models=names,
             message=message,
+            verified=True,
         )
 
     def is_ready(self) -> bool:
         """Return True only when Ollama and the configured model are usable."""
         status = self.check()
         return status.connected and status.model_available
+
+    def test_connection(self) -> ModelStatus:
+        """Actively verify that Ollama is reachable and the model is installed."""
+        return self.check()
 
     # ------------------------------------------------------------------
     # Text generation

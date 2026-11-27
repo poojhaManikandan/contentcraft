@@ -1,4 +1,4 @@
-"""Common interface implemented by local and hosted model clients."""
+"""Common interface implemented by the local Ollama model client."""
 
 from __future__ import annotations
 

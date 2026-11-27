@@ -1,4 +1,4 @@
-"""Shared exceptions for local and hosted model providers."""
+"""Shared exceptions for the local Ollama provider."""
 
 from __future__ import annotations
 

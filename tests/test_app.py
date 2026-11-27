@@ -13,6 +13,7 @@ PAGES = (
     "Document Summarizer",
     "Text Rewriter",
     "Keyword Extractor",
+    "Settings",
 )
 
 SAMPLE_TEXT = (
@@ -38,17 +39,21 @@ class AppSmokeTests(unittest.TestCase):
             app.sidebar.radio[0].set_value(page).run()
             self.assertEqual(len(app.exception), 0, f"Page failed: {page}")
 
-    def test_hosted_ui_hides_provider_details(self) -> None:
+    def test_local_only_ui_has_no_api_key_input(self) -> None:
         app = AppTest.from_file("app.py", default_timeout=60).run()
+        app.sidebar.radio[0].set_value("Settings").run()
+        labels = [str(element.label) for element in app.text_input]
+
+        self.assertIn("Ollama URL", labels)
+        self.assertIn("Ollama model", labels)
+        self.assertFalse(any("api key" in label.lower() for label in labels))
+
         rendered = " ".join(str(element.value) for element in app.markdown)
         rendered += " " + " ".join(str(element.value) for element in app.caption)
         lowered = rendered.lower()
-
-        self.assertNotIn("gemini", lowered)
-        self.assertNotIn("google", lowered)
-        self.assertNotIn("generativelanguage", lowered)
-        self.assertNotIn("setup help", lowered)
-        self.assertNotIn("academic project", lowered)
+        self.assertIn("ollama", lowered)
+        self.assertNotIn("api key required", lowered)
+        self.assertNotIn("bring your own key", lowered)
 
     def test_extractive_summary_ui_flow(self) -> None:
         app = AppTest.from_file("app.py", default_timeout=60).run()
